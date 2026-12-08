@@ -1,0 +1,7 @@
+# Build folders made by the monthly job (never kept in the repository)
+out/
+data/
+fonts-src/
+*.pmtiles
+*.osm.pbf
+planetiler.jar

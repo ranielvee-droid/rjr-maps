@@ -1,0 +1,380 @@
+# Build RJR map: once a month (and when run by hand) this makes RJR's own
+# offline map files from free OpenStreetMap data and publishes them as a
+# GitHub Release. The store PC downloads the newest release later, without
+# a password, from:
+#   https://github.com/ranielvee-droid/rjr-maps/releases/latest/download/<file name>
+# Which areas are built comes ONLY from areas.json (owner, 7 Dec 2026:
+# "Bago City only first, soon we will expand it").
+#
+# Two jobs: "build" downloads and runs outside programs (Planetiler, fonts)
+# with a READ-ONLY token; "publish" only runs gh and jq on the finished files
+# and is the only part that may write to this repository.
+name: Build RJR map
+
+on:
+  schedule:
+    # 04:23 UTC on the 2nd of every month (12:23 noon in the Philippines).
+    - cron: '23 4 2 * *'
+  workflow_dispatch:
+    inputs:
+      planetiler_version:
+        description: 'Planetiler version to use (leave empty for the pinned one)'
+        required: false
+        default: ''
+      planetiler_sha256:
+        description: 'sha256 of that planetiler.jar (needed when a version is given)'
+        required: false
+        default: ''
+
+# Nothing by default; each job asks only for what it needs.
+permissions: {}
+
+# Never two builds at the same time (they would publish over each other).
+concurrency:
+  group: build-map
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    env:
+      # The pinned Planetiler version and the sha256 of its planetiler.jar.
+      # To move to a newer version, change BOTH lines together.
+      PLANETILER_PIN: '0.8.3'
+      PLANETILER_SHA256: '7940f07091372ead8a7c2f1f79d5d5abc9145bacd036de87babc9c5c57a8166c'
+      PLANETILER_INPUT: ${{ inputs.planetiler_version }}
+      PLANETILER_INPUT_SHA256: ${{ inputs.planetiler_sha256 }}
+      SOURCE_BASE: https://download.openstreetmap.fr/extracts/asia/philippines
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Get the map tools
+        uses: actions/checkout@v4
+        with:
+          # The token is not kept in .git/config, so no program below can use it.
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      # The self-test uses its own copy of the owner's list; the real
+      # areas.json is only checked, so the owner may add places or widen the
+      # corners by editing areas.json alone.
+      - name: Self-test the map tools and check areas.json
+        run: |
+          node scripts/test.mjs
+          node scripts/areas.mjs areas.json
+
+      - name: Choose the version and the Planetiler version
+        id: version
+        run: |
+          echo "version=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+          echo "month=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
+          v="$PLANETILER_PIN"
+          sum="$PLANETILER_SHA256"
+          if [[ -n "$PLANETILER_INPUT" ]]; then
+            v="$PLANETILER_INPUT"
+            sum="$PLANETILER_INPUT_SHA256"
+          fi
+          if ! [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Planetiler version must look like 1.2.3 (got '$v')"
+            exit 1
+          fi
+          sum=$(echo "$sum" | tr 'A-F' 'a-f')
+          if ! [[ "$sum" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Planetiler v$v needs its sha256 (64 letters and numbers) next to the version."
+            exit 1
+          fi
+          echo "PLANETILER_VERSION=$v" >> "$GITHUB_ENV"
+          echo "PLANETILER_JAR_SHA256=$sum" >> "$GITHUB_ENV"
+
+      # A published version must never change (the store PC keeps a version
+      # it has and never downloads it again), so only one map per day (UTC).
+      - name: Stop if today's map is already published
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          draft=$(gh release view "map-$VERSION" --json isDraft -q .isDraft 2>/dev/null || echo none)
+          if [[ "$draft" == "false" ]]; then
+            echo "::error::A map was already published today ($VERSION, UTC). Nothing was changed. Run it again tomorrow."
+            exit 1
+          fi
+          echo "No published map for $VERSION yet."
+
+      - name: Planetiler latest release (a hint for updating the pin)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          latest=$(gh release view -R onthegomap/planetiler --json tagName -q .tagName || echo "unknown")
+          echo "Pinned Planetiler: v$PLANETILER_VERSION"
+          echo "Latest Planetiler release: $latest"
+          echo "PLANETILER_LATEST=$latest" >> "$GITHUB_ENV"
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      # Only the pinned planetiler.jar with the right fingerprint is run.
+      # If it cannot be downloaded the job stops; the current map stays.
+      - name: Download Planetiler and check it
+        run: |
+          url="https://github.com/onthegomap/planetiler/releases/download/v${PLANETILER_VERSION}/planetiler.jar"
+          if ! curl -fsSL --retry 3 -o planetiler.jar "$url"; then
+            echo "::error::Planetiler v${PLANETILER_VERSION} could not be downloaded. Nothing was published; the current map stays. Latest Planetiler release: ${PLANETILER_LATEST:-unknown} (to move to it, change PLANETILER_PIN and PLANETILER_SHA256 together)."
+            exit 1
+          fi
+          if ! echo "$PLANETILER_JAR_SHA256  planetiler.jar" | sha256sum -c -; then
+            # Shows the fingerprint of what GitHub served, so a person can compare it with the Planetiler release page
+            # and update PLANETILER_SHA256 on purpose. It is never trusted automatically.
+            echo "::error::planetiler.jar v${PLANETILER_VERSION} does not have the expected fingerprint. Downloaded file: $(sha256sum planetiler.jar | cut -d' ' -f1). It was not run and nothing was published."
+            exit 1
+          fi
+          ls -l planetiler.jar
+
+      - name: Download the OpenStreetMap data (Negros) and check it
+        id: osm
+        run: |
+          mkdir -p data
+          ok=no
+          for attempt in 1 2 3; do
+            curl -fsSL --retry 3 -o data/source.md5 "$SOURCE_BASE/negros_island_region.osm.pbf.md5"
+            curl -fsSL --retry 3 -o data/source.state.txt "$SOURCE_BASE/negros_island_region.state.txt"
+            curl -fSL --retry 3 --no-progress-meter -o data/negros.osm.pbf "$SOURCE_BASE/negros_island_region-latest.osm.pbf"
+            # The .md5 file reads "<md5>  negros_island_region.osm.pbf".
+            expected=$(awk '$2 ~ /negros_island_region\.osm\.pbf$/ { print tolower($1); exit }' data/source.md5)
+            if ! [[ "$expected" =~ ^[0-9a-f]{32}$ ]]; then
+              echo "::error::The .md5 file does not name negros_island_region.osm.pbf:"
+              cat data/source.md5
+              exit 1
+            fi
+            actual=$(md5sum data/negros.osm.pbf | cut -d' ' -f1)
+            if [[ "$actual" == "$expected" ]]; then ok=yes; break; fi
+            # The server may have swapped in a newer file between downloads.
+            echo "::warning::Download $attempt: md5 $actual does not match $expected; trying again in 60 s"
+            sleep 60
+          done
+          if [[ "$ok" != "yes" ]]; then
+            echo "::error::The OpenStreetMap file failed the md5 check 3 times. Nothing was published."
+            exit 1
+          fi
+          # state.txt has a line like: timestamp=2026-12-06T20\:21\:02Z
+          ts=$(grep -m1 '^timestamp=' data/source.state.txt | cut -d= -f2- | sed 's/\\:/:/g' | tr -d '\r')
+          if [[ -z "$ts" ]] || ! date -u -d "$ts" > /dev/null 2>&1; then
+            echo "::error::No valid timestamp= line in the .state.txt file:"
+            cat data/source.state.txt
+            exit 1
+          fi
+          ts=$(date -u -d "$ts" +%Y-%m-%dT%H:%M:%SZ)
+          echo "OpenStreetMap data time: $ts ($(stat -c %s data/negros.osm.pbf) bytes, md5 OK)"
+          echo "osm_timestamp=$ts" >> "$GITHUB_OUTPUT"
+
+      # Planetiler downloads Natural Earth, water polygons and lake lines
+      # into data/sources; kept for re-runs in the same month only, so each
+      # month gets fresh copies.
+      - name: Reuse this month's Planetiler sources
+        uses: actions/cache@v4
+        with:
+          path: data/sources
+          key: planetiler-sources-${{ steps.version.outputs.month }}
+
+      - name: Build one map file per area
+        run: |
+          mkdir -p out
+          while read -r area file bounds; do
+            echo "::group::Build $area ($file, bounds $bounds)"
+            # </dev/null: java must not read the area list from the loop.
+            java -Xmx10g -jar planetiler.jar \
+              --osm-path=data/negros.osm.pbf \
+              --download \
+              --bounds="$bounds" \
+              --output="out/$file" \
+              --force \
+              --languages=en \
+              --fetch-wikidata=false \
+              --maxzoom=14 < /dev/null
+            echo "::endgroup::"
+          done < <(node scripts/areas.mjs --list areas.json)
+
+      - name: Check every map file
+        run: |
+          while read -r area file bounds; do
+            node scripts/check-pmtiles.mjs "out/$file" --bounds "$bounds" --minzoom 0 --maxzoom 14 < /dev/null
+          done < <(node scripts/areas.mjs --list areas.json)
+
+      - name: Pack the map letters (fonts.json)
+        run: |
+          rm -rf fonts-src
+          mkdir -p fonts-src
+          stacks=("Noto Sans Regular" "Noto Sans Medium" "Noto Sans Italic")
+          roots=()
+          # First choice: Protomaps basemaps-assets (fonts/<stack>/<range>.pbf).
+          if git clone --quiet --depth 1 --filter=blob:none --sparse https://github.com/protomaps/basemaps-assets fonts-src/protomaps \
+             && git -C fonts-src/protomaps sparse-checkout set "${stacks[@]/#/fonts/}"; then
+            roots+=("fonts-src/protomaps/fonts")
+          else
+            echo "::warning::Could not get fonts from protomaps/basemaps-assets (git)"
+          fi
+          missing=no
+          for s in "${stacks[@]}"; do
+            [[ -f "fonts-src/protomaps/fonts/$s/0-255.pbf" ]] || missing=yes
+          done
+          # Second choice: the same files from the project's web copy
+          # (protomaps.github.io), one range at a time. A range that is not
+          # there is simply left out.
+          if [[ "$missing" == "yes" ]]; then
+            echo "Some fonts are missing; trying protomaps.github.io"
+            ranges=$(node --input-type=module -e "import { RANGES } from './scripts/pack-fonts.mjs'; console.log(RANGES.join(' '))")
+            for s in "${stacks[@]}"; do
+              mkdir -p "fonts-src/pages/$s"
+              for r in $ranges; do
+                curl -fsS --retry 3 -o "fonts-src/pages/$s/$r.pbf" \
+                  "https://protomaps.github.io/basemaps-assets/fonts/${s// /%20}/$r.pbf" \
+                  || rm -f "fonts-src/pages/$s/$r.pbf"
+              done
+            done
+            roots+=("fonts-src/pages")
+          fi
+          node scripts/pack-fonts.mjs --out out/fonts.json "${roots[@]}"
+
+      - name: Write manifest.json and the release notes
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          OSM_TIMESTAMP: ${{ steps.osm.outputs.osm_timestamp }}
+        run: |
+          node scripts/make-manifest.mjs --areas areas.json --dir out \
+            --version "$VERSION" --osm-timestamp "$OSM_TIMESTAMP" --out out/manifest.json
+          cat out/manifest.json
+          {
+            echo "RJR offline map, built $VERSION."
+            echo
+            echo "OpenStreetMap data time: $OSM_TIMESTAMP"
+            echo "Planetiler: v$PLANETILER_VERSION"
+            echo
+            echo "| File | Area | Size |"
+            echo "|---|---|---|"
+            jq -r '.files[] | "| \(.name) | \(.title // "-") | \((.bytes / 1048576 * 10 | round) / 10) MB |"' out/manifest.json
+            echo
+            echo "Map data © OpenStreetMap contributors, ODbL"
+            echo "Tiles: OpenMapTiles schema (© OpenMapTiles)"
+            echo "Fonts: Noto Sans, SIL Open Font License"
+          } > out/notes.md
+
+      - name: Hand the finished files to the publish job
+        uses: actions/upload-artifact@v4
+        with:
+          name: map-files
+          path: out/
+          retention-days: 3
+          if-no-files-found: error
+
+      - name: Summary
+        if: always()
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          OSM_TIMESTAMP: ${{ steps.osm.outputs.osm_timestamp }}
+        run: |
+          {
+            echo "## RJR map ${VERSION:-(not built)}"
+            echo
+            echo "- OpenStreetMap data time: ${OSM_TIMESTAMP:-unknown}"
+            echo "- Planetiler: v${PLANETILER_VERSION:-unknown} (latest release: ${PLANETILER_LATEST:-unknown})"
+            echo "- Java: $(java -version 2>&1 | head -1 || echo unknown)"
+            echo "- Node.js: $(node --version)"
+            echo
+            if [[ -f out/manifest.json ]]; then
+              echo "| File | Area | Main | Bytes |"
+              echo "|---|---|---|---|"
+              jq -r '.files[] | "| \(.name) | \(.title // "-") | \(if .main then "yes" else "" end) | \(.bytes) |"' out/manifest.json
+            else
+              echo "No manifest.json was made (the build stopped before it)."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # Runs no downloaded program: only gh and jq on the files the build made.
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - name: Get the finished files
+        uses: actions/download-artifact@v4
+        with:
+          name: map-files
+          path: out
+
+      - name: Publish the release
+        run: |
+          tag="map-$VERSION"
+          if ! [[ "$VERSION" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+            echo "::error::Bad version '$VERSION'"
+            exit 1
+          fi
+          # Only the files manifest.json lists, plus manifest.json itself.
+          files=()
+          while read -r name; do
+            if ! [[ "$name" =~ ^[a-z0-9-]+\.(pmtiles|json)$ ]] || [[ "$name" == "manifest.json" ]] || [[ ! -f "out/$name" ]]; then
+              echo "::error::manifest.json names a file that is not allowed or missing: $name"
+              exit 1
+            fi
+            files+=("out/$name")
+          done < <(jq -r '.files[].name' out/manifest.json)
+          draft=$(gh release view "$tag" --json isDraft -q .isDraft 2>/dev/null || echo none)
+          if [[ "$draft" == "false" ]]; then
+            # Never change a published map: the store PC would not notice.
+            echo "::error::A map was already published today ($VERSION, UTC). Nothing was changed. Run it again tomorrow."
+            exit 1
+          fi
+          if [[ "$draft" == "true" ]]; then
+            # A draft is never "latest"; it is only left over from a stopped run.
+            echo "Removing the unfinished draft $tag left by an earlier run"
+            gh release delete "$tag" --yes < /dev/null
+          fi
+          # Made as a draft first, so nobody downloads it half uploaded; it
+          # becomes "latest" only once every file is up.
+          gh release create "$tag" "${files[@]}" out/manifest.json \
+            --title "RJR map $VERSION" --notes-file out/notes.md --draft
+          gh release edit "$tag" --draft=false --latest
+
+      # GitHub turns off a monthly job in a public repository after 60 days
+      # with no commit. This small file is updated after every map so the job
+      # keeps running. If it fails, the map is still published.
+      - name: Note the last map in last-build.txt (keeps the monthly job on)
+        run: |
+          osm=$(jq -r .osmTimestamp out/manifest.json)
+          text="Last RJR map: map-$VERSION (OpenStreetMap data time $osm)"
+          sha=$(gh api "repos/$GH_REPO/contents/last-build.txt" -q .sha 2>/dev/null || true)
+          args=(-X PUT "repos/$GH_REPO/contents/last-build.txt" -f "message=Map $VERSION published" -f "content=$(printf '%s\n' "$text" | base64 -w0)")
+          if [[ -n "$sha" ]]; then args+=(-f "sha=$sha"); fi
+          if ! gh api "${args[@]}" > /dev/null; then
+            echo "::warning::Could not update last-build.txt. The map is published; see README (Enable workflow) if the monthly job ever stops."
+          fi
+
+      - name: Keep only the newest 3 map releases
+        run: |
+          gh release list --limit 200 --json tagName,isDraft -q '.[] | select(.isDraft | not) | .tagName' \
+            | grep -E '^map-[0-9]{4}-[0-9]{2}-[0-9]{2}$' \
+            | sort -r \
+            | tail -n +4 \
+            | while read -r old; do
+                echo "Deleting old release $old"
+                gh release delete "$old" --yes --cleanup-tag < /dev/null
+              done
