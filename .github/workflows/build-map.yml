@@ -6,6 +6,9 @@
 # Which areas are built comes ONLY from areas.json (owner, 7 Dec 2026:
 # "Bago City only first, soon we will expand it").
 #
+# Since 8 Dec 2026 each area also gets a road network file "<area>-roads.json"
+# for the store PC's own route finder (scripts/build-roads.mjs).
+#
 # Two jobs: "build" downloads and runs outside programs (Planetiler, fonts)
 # with a READ-ONLY token; "publish" only runs gh and jq on the finished files
 # and is the only part that may write to this repository.
@@ -214,6 +217,21 @@ jobs:
             node scripts/check-pmtiles.mjs "out/$file" --bounds "$bounds" --minzoom 0 --maxzoom 14 < /dev/null
           done < <(node scripts/areas.mjs --list areas.json)
 
+      # The road network of each area (<area>-roads.json), for the store PC's
+      # own route finder. Made from the same OpenStreetMap file, by our own
+      # small script (no outside program), then checked before publishing.
+      - name: Build the road network files
+        env:
+          OSM_TIMESTAMP: ${{ steps.osm.outputs.osm_timestamp }}
+        run: |
+          node scripts/build-roads.mjs data/negros.osm.pbf areas.json out --osm-timestamp "$OSM_TIMESTAMP"
+
+      - name: Check every road network file
+        run: |
+          while read -r area file bounds; do
+            node scripts/check-roads.mjs "out/$area-roads.json" --area "$area" --bounds "$bounds" < /dev/null
+          done < <(node scripts/areas.mjs --list areas.json)
+
       - name: Pack the map letters (fonts.json)
         run: |
           rm -rf fonts-src
@@ -266,6 +284,7 @@ jobs:
             echo "| File | Area | Size |"
             echo "|---|---|---|"
             jq -r '.files[] | "| \(.name) | \(.title // "-") | \((.bytes / 1048576 * 10 | round) / 10) MB |"' out/manifest.json
+            jq -r '(.roads // [])[] | "| \(.name) | \(.area) (roads) | \((.bytes / 1048576 * 10 | round) / 10) MB |"' out/manifest.json
             echo
             echo "Map data © OpenStreetMap contributors, ODbL"
             echo "Tiles: OpenMapTiles schema (© OpenMapTiles)"
@@ -298,6 +317,7 @@ jobs:
               echo "| File | Area | Main | Bytes |"
               echo "|---|---|---|---|"
               jq -r '.files[] | "| \(.name) | \(.title // "-") | \(if .main then "yes" else "" end) | \(.bytes) |"' out/manifest.json
+              jq -r '(.roads // [])[] | "| \(.name) | \(.area) (roads) | | \(.bytes) |"' out/manifest.json
             else
               echo "No manifest.json was made (the build stopped before it)."
             fi
@@ -328,7 +348,8 @@ jobs:
             echo "::error::Bad version '$VERSION'"
             exit 1
           fi
-          # Only the files manifest.json lists, plus manifest.json itself.
+          # Only the files manifest.json lists (the map files and the road
+          # network files), plus manifest.json itself.
           files=()
           while read -r name; do
             if ! [[ "$name" =~ ^[a-z0-9-]+\.(pmtiles|json)$ ]] || [[ "$name" == "manifest.json" ]] || [[ ! -f "out/$name" ]]; then
@@ -336,7 +357,7 @@ jobs:
               exit 1
             fi
             files+=("out/$name")
-          done < <(jq -r '.files[].name' out/manifest.json)
+          done < <(jq -r '.files[].name, (.roads // [])[].name' out/manifest.json)
           draft=$(gh release view "$tag" --json isDraft -q .isDraft 2>/dev/null || echo none)
           if [[ "$draft" == "false" ]]; then
             # Never change a published map: the store PC would not notice.

@@ -8,12 +8,16 @@
 
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, truncateSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, truncateSync, copyFileSync } from 'node:fs';
+import { deflateSync } from 'node:zlib';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { RANGES, STACKS } from './pack-fonts.mjs';
 import { parseHeader, HEADER_BYTES } from './pmtiles-header.mjs';
+import { wayInfo, buildAreaRoads, widen, roadsFileName, ROADS_ATTRIBUTION, cleanName, borrowNames } from './build-roads.mjs';
+import { checkRoads } from './check-roads.mjs';
+import { readOsmPbfFile, readOsmHeaderFile } from './osm-pbf.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = join(here, '..');
@@ -58,6 +62,82 @@ function fakePmtiles(path, { bounds = [122.78, 10.40, 123.17, 10.66], tileType =
 }
 
 const sha = (p) => createHash('sha256').update(readFileSync(p)).digest('hex');
+
+// A tiny OpenStreetMap .osm.pbf writer (protobuf by hand), only for the test:
+// a header block, then blocks of dense nodes and ways, each zlib-compressed.
+const pb = {
+  uv(n) { const out = []; do { let b = n % 128; n = Math.floor(n / 128); if (n > 0) b |= 0x80; out.push(b); } while (n > 0); return Buffer.from(out); },
+  zz: (n) => (n >= 0 ? 2 * n : -2 * n - 1),
+  key: (f, w) => pb.uv(f * 8 + w),
+  num: (f, n) => Buffer.concat([pb.key(f, 0), pb.uv(n)]),
+  bytes: (f, b) => Buffer.concat([pb.key(f, 2), pb.uv(b.length), Buffer.from(b)]),
+  packed: (f, arr) => pb.bytes(f, Buffer.concat(arr.map((n) => pb.uv(n)))),
+  delta: (arr) => arr.map((v, i) => pb.zz(v - (i ? arr[i - 1] : 0))),
+};
+function pbfBlob(type, payload) {
+  const blob = Buffer.concat([pb.num(2, payload.length), pb.bytes(3, deflateSync(payload))]);
+  const head = Buffer.concat([pb.bytes(1, Buffer.from(type)), pb.num(3, blob.length)]);
+  const len = Buffer.alloc(4); len.writeUInt32BE(head.length);
+  return Buffer.concat([len, head, blob]);
+}
+/** nodes: [[id, lat, lon], ...]; ways: [[id, { tags }, [refs]], ...]; blocks: list of 'nodes:<from>-<to>' or 'ways'. */
+function fakePbf(path, { nodes, ways, timestamp = null, blocks = ['nodes', 'ways'] }) {
+  const header = Buffer.concat([pb.bytes(4, Buffer.from('OsmSchema-V0.6')), pb.bytes(4, Buffer.from('DenseNodes')),
+    pb.bytes(16, Buffer.from('rjr-test')), ...(timestamp ? [pb.num(32, Math.floor(Date.parse(timestamp) / 1000))] : [])]);
+  const parts = [pbfBlob('OSMHeader', header)];
+  for (const b of blocks) {
+    const strings = [''];
+    const sid = (t) => { let i = strings.indexOf(t); if (i < 0) { i = strings.length; strings.push(t); } return i; };
+    let group;
+    if (b.startsWith('nodes')) {
+      const [from, to] = (b.split(':')[1] ?? `0-${nodes.length}`).split('-').map(Number);
+      const list = nodes.slice(from, to);
+      const dense = Buffer.concat([pb.packed(1, pb.delta(list.map((x) => x[0]))),
+        pb.packed(8, pb.delta(list.map((x) => Math.round(x[1] * 1e7)))), pb.packed(9, pb.delta(list.map((x) => Math.round(x[2] * 1e7))))]);
+      group = pb.bytes(2, dense);
+    } else {
+      group = Buffer.concat(ways.map(([id, tags, refs]) => pb.bytes(3, Buffer.concat([pb.num(1, id),
+        pb.packed(2, Object.keys(tags).map(sid)), pb.packed(3, Object.values(tags).map(sid)), pb.packed(8, pb.delta(refs))]))));
+    }
+    const table = Buffer.concat(strings.map((t) => pb.bytes(1, Buffer.from(t))));
+    parts.push(pbfBlob('OSMData', Buffer.concat([pb.bytes(1, table), pb.bytes(2, group)])));
+  }
+  writeFileSync(path, Buffer.concat(parts));
+}
+
+// Hand-made roads around Bago City (bounds 122.78, 10.40, 123.17, 10.66).
+const ROAD_NODES = [
+  [1, 10.50, 122.90], [2, 10.50, 122.91], [3, 10.51, 122.91], [4, 10.52, 122.91], [5, 10.51, 122.92], [6, 10.51, 122.90],
+  [7, 10.70, 123.30], [8, 10.71, 123.31], // far outside the area
+  [9, 10.67, 123.00], // just outside the area, inside the 2 km margin
+  [10, 10.75, 123.00], // outside, but on a road that enters the area
+  [11, 10.50, 122.95], [12, 10.50, 122.96],
+];
+const ROAD_WAYS = [
+  [100, { highway: 'residential', name: '  Rizal <  Street\u0007 ' }, [1, 2, 3, 4]], // < and a control character are taken out
+  [101, { highway: 'primary', ref: 'N7', oneway: 'yes', width: '7.5 m' }, [6, 3, 5]], // crosses Rizal Street at node 3
+  [102, { highway: 'tertiary', oneway: '-1', access: 'yes', motor_vehicle: 'private' }, [5, 9, 10]],
+  [103, { highway: 'trunk', name: 'Far Road' }, [7, 8]], // never inside: dropped
+  [104, { highway: 'footway' }, [11, 12]], // not for vehicles: dropped
+  [105, { highway: 'service', junction: 'roundabout', maxweight: '5 t' }, [2, 12]],
+  [106, { highway: 'residential', access: 'no', motor_vehicle: 'yes', hgv: 'yes', maxweight: '3' }, [4, 5, 99, 6, 1]], // point 99 missing: one piece kept
+  [107, { highway: 'construction' }, [1, 6]], // being built: dropped
+  [108, { highway: 'residential', junction: 'roundabout', oneway: 'no', width: 'narrow' }, [6, 6, 1]],
+];
+const ROAD_TS = '2026-12-07T00:19:35.000Z';
+const EXPECTED_ROADS = {
+  schema: 1, area: 'bago-city', bounds: [122.78, 10.40, 123.17, 10.66], osmTimestamp: ROAD_TS, attribution: '© OpenStreetMap contributors, ODbL 1.0',
+  nodes: [10500000, 122900000, 10500000, 122910000, 10510000, 122910000, 10520000, 122910000, 10510000, 122900000,
+    10510000, 122920000, 10670000, 123000000, 10750000, 123000000, 10500000, 122960000],
+  ways: [
+    { id: 100, c: 'residential', n: 'Rizal Street', o: 0, acc: null, hgv: null, w: null, pts: [0, 1, 2, 3] },
+    { id: 101, c: 'primary', n: 'N7', o: 1, acc: null, hgv: null, w: 7.5, pts: [4, 2, 5] },
+    { id: 102, c: 'tertiary', n: null, o: -1, acc: 'private', hgv: null, w: null, pts: [5, 6, 7] },
+    { id: 105, c: 'service', n: null, o: 1, acc: null, hgv: 'no', w: null, pts: [1, 8] },
+    { id: 106, c: 'residential', n: null, o: 0, acc: null, hgv: 'yes', w: null, pts: [3, 5] },
+    { id: 108, c: 'residential', n: null, o: 0, acc: null, hgv: null, w: null, pts: [4, 0] },
+  ],
+};
 const CONTRACT_AREAS = [{ area: 'bago-city', title: 'Bago City', file: 'bago-city.pmtiles', bounds: [122.78, 10.40, 123.17, 10.66], main: true }];
 
 try {
@@ -185,6 +265,156 @@ try {
   check('check-pmtiles refuses: too short', run('check-pmtiles.mjs', [join(tmp, 'short.pmtiles'), '--bounds', bago]).code === 1);
   check('check-pmtiles needs --bounds', run('check-pmtiles.mjs', [tiles]).code === 1);
 
+  // 4b. Road network files (build-roads, check-roads, the .osm.pbf reader).
+  const wi = (tags) => wayInfo(tags);
+  check('wayInfo keeps vehicle roads', ['trunk', 'primary_link', 'residential', 'living_street', 'service', 'track', 'road', 'motorway']
+    .every((c) => wi({ highway: c })?.c === c));
+  check('wayInfo drops footways, paths, steps, cycleways, construction', ['footway', 'path', 'steps', 'cycleway', 'pedestrian',
+    'bridleway', 'construction', 'proposed', undefined].every((c) => wi(c === undefined ? {} : { highway: c }) === null));
+  check('oneway: yes/true/1 = 1', ['yes', 'true', '1', 'Yes'].every((v) => wi({ highway: 'road', oneway: v }).o === 1));
+  check('oneway: -1/reverse = -1', ['-1', 'reverse'].every((v) => wi({ highway: 'road', oneway: v }).o === -1));
+  check('oneway: roundabout and circular = 1, unless oneway=no', wi({ highway: 'road', junction: 'roundabout' }).o === 1 &&
+    wi({ highway: 'road', junction: 'circular' }).o === 1 && wi({ highway: 'road', junction: 'circular', oneway: 'no' }).o === 0 &&
+    wi({ highway: 'road', junction: 'roundabout', oneway: 'no' }).o === 0 && wi({ highway: 'road', oneway: 'alternating' }).o === 0);
+  check('access: no/private/destination, the most exact tag wins', wi({ highway: 'road', access: 'private' }).acc === 'private' &&
+    wi({ highway: 'road', vehicle: 'destination', access: 'no' }).acc === 'destination' &&
+    wi({ highway: 'road', motor_vehicle: 'yes', access: 'no' }).acc === null && wi({ highway: 'road', access: 'permissive' }).acc === null &&
+    wi({ highway: 'road', motor_vehicle: 'no' }).acc === 'no');
+  check('hgv: tag, or maxweight under 10 t', wi({ highway: 'road', hgv: 'no' }).hgv === 'no' && wi({ highway: 'road', hgv: 'yes', maxweight: '2' }).hgv === 'yes' &&
+    wi({ highway: 'road', maxweight: '9.5' }).hgv === 'no' && wi({ highway: 'road', maxweight: '10 t' }).hgv === null &&
+    wi({ highway: 'road', maxweight: 'none' }).hgv === null && wi({ highway: 'road', hgv: 'destination' }).hgv === null);
+  check('motorcar=no: no trucks, three-wheelers still go', wi({ highway: 'service', motorcar: 'no', motorcycle: 'yes' }).hgv === 'no' &&
+    wi({ highway: 'service', motorcar: 'no' }).acc === null && wi({ highway: 'road', motorcar: 'yes' }).hgv === null &&
+    wi({ highway: 'road', motorcar: 'no', hgv: 'yes' }).hgv === 'yes');
+  check('width in metres', wi({ highway: 'road', width: '3' }).w === 3 && wi({ highway: 'road', width: '2,5 m' }).w === 2.5 &&
+    wi({ highway: 'road', width: "10'" }).w === null && wi({ highway: 'road' }).w === null);
+  check('name, else ref, else null', wi({ highway: 'road', name: 'A', ref: 'N7' }).n === 'A' && wi({ highway: 'road', ref: 'N7' }).n === 'N7' &&
+    wi({ highway: 'road', name: '  ' }).n === null);
+  // The store server refuses the whole file for a name with < > or control characters, or over 200 letters.
+  const long = wi({ highway: 'road', name: 'Purok '.repeat(50) }).n;
+  check('names made plain for the store server', wi({ highway: 'road', name: 'Bago -> Ma-ao Road' }).n === 'Bago - Ma-ao Road' &&
+    wi({ highway: 'road', name: 'Purok 1 > Purok 2' }).n === 'Purok 1 Purok 2' && wi({ highway: 'road', name: 'A\u0000\u001fB\u007fC\tD' }).n === 'A B C D' &&
+    wi({ highway: 'road', name: '<>', ref: 'N7' }).n === 'N7' && wi({ highway: 'road', name: '<\u0001>' }).n === null &&
+    long.length <= 200 && long.length >= 195 && long === long.trim() &&
+    wi({ highway: 'road', name: 'a'.repeat(199) + '\u{1F600}' }).n === 'a'.repeat(199), JSON.stringify(long));
+  check('widen adds 0.02 degrees', JSON.stringify(widen([1, 2, 3, 4]).map((v) => Math.round(v * 100) / 100)) === JSON.stringify([0.98, 1.98, 3.02, 4.02]));
+  check('roads file name', roadsFileName('bago-city') === 'bago-city-roads.json');
+
+  const coords = new Map(ROAD_NODES.map(([id, la, lo]) => [id, [Math.round(la * 1e6), Math.round(lo * 1e6)]]));
+  const direct = buildAreaRoads({ area: 'bago-city', bounds: [122.78, 10.40, 123.17, 10.66], osmTimestamp: ROAD_TS,
+    ways: ROAD_WAYS.map(([id, tags, refs]) => ({ id, refs, info: wayInfo(tags) })).filter((w) => w.info),
+    coordOf: (id) => coords.get(id) ?? null });
+  check('buildAreaRoads makes the shared format (crossings share one point)', JSON.stringify(direct.roads) === JSON.stringify(EXPECTED_ROADS),
+    JSON.stringify(direct.roads));
+  check('buildAreaRoads counts the missing point and the split road', direct.stats.pointsMissing === 1 && direct.stats.waysSplit === 1 &&
+    direct.stats.waysKept === 6 && direct.stats.ways === 6 && direct.stats.nodes === 9, JSON.stringify(direct.stats));
+  check('every road id is in the file once', new Set(direct.roads.ways.map((w) => w.id)).size === direct.roads.ways.length);
+  check('the roads file carries the OpenStreetMap credit', direct.roads.attribution === ROADS_ATTRIBUTION);
+  const longest = buildAreaRoads({ area: 'bago-city', bounds: [122.78, 10.40, 123.17, 10.66], osmTimestamp: ROAD_TS,
+    ways: [{ id: 5, refs: [1, 2, 99, 6, 5, 4], info: wayInfo({ highway: 'road' }) }], coordOf: (id) => coords.get(id) ?? null });
+  check('a split road keeps its longest piece', longest.roads.ways.length === 1 && longest.roads.ways[0].pts.length === 3 &&
+    JSON.stringify(longest.roads.nodes) === JSON.stringify([...coords.get(6), ...coords.get(5), ...coords.get(4)]), JSON.stringify(longest.roads));
+
+  // The same roads through a real (tiny) .osm.pbf file and the command line.
+  // The ways block sits between two node blocks: the two passes do not care about order.
+  const pbf = join(tmp, 'tiny.osm.pbf');
+  fakePbf(pbf, { nodes: ROAD_NODES, ways: ROAD_WAYS, timestamp: ROAD_TS, blocks: ['nodes:0-4', 'ways', 'nodes:4-12'] });
+  let seen = { n: 0, w: 0 };
+  readOsmPbfFile(pbf, { node: () => { seen.n += 1; }, way: () => { seen.w += 1; } });
+  check('osm-pbf reads every node and way', seen.n === 12 && seen.w === 9, JSON.stringify(seen));
+  check('osm-pbf reads the header data time', readOsmHeaderFile(pbf).replicationTimestamp === ROAD_TS);
+  mkdirSync(join(tmp, 'out'), { recursive: true });
+  const br = run('build-roads.mjs', [pbf, contractAreas, join(tmp, 'out')]);
+  const roadsPath = join(tmp, 'out', 'bago-city-roads.json');
+  check('build-roads runs', br.code === 0, br.out);
+  check('build-roads writes the expected file', br.code === 0 && readFileSync(roadsPath, 'utf8') === JSON.stringify(EXPECTED_ROADS), br.out);
+  const brTs = run('build-roads.mjs', [pbf, contractAreas, join(tmp, 'roads-ts'), '--osm-timestamp', '2026-12-06T20:21:02Z']);
+  check('build-roads --osm-timestamp wins over the header', brTs.code === 0 &&
+    JSON.parse(readFileSync(join(tmp, 'roads-ts', 'bago-city-roads.json'), 'utf8')).osmTimestamp === '2026-12-06T20:21:02.000Z', brTs.out);
+  const pbfNoTs = join(tmp, 'no-time.osm.pbf');
+  fakePbf(pbfNoTs, { nodes: ROAD_NODES, ways: ROAD_WAYS });
+  const brNoTs = run('build-roads.mjs', [pbfNoTs, contractAreas, join(tmp, 'roads-no-ts')]);
+  check('build-roads stops without a data time', brNoTs.code === 1 && /osm-timestamp/.test(brNoTs.out), brNoTs.out);
+  check('build-roads needs three paths', run('build-roads.mjs', [pbf, contractAreas]).code === 2);
+  check('build-roads stops on a bad areas.json', run('build-roads.mjs', [pbf, join(tmp, 'broken.json'), join(tmp, 'x')]).code === 1);
+  const twoRoadAreas = join(tmp, 'areas-two-roads.json');
+  writeFileSync(twoRoadAreas, JSON.stringify([base, { ...second, bounds: [122.85, 10.45, 122.885, 10.485] }]));
+  const br2 = run('build-roads.mjs', [pbf, twoRoadAreas, join(tmp, 'roads-two')]);
+  const pulu = br2.code === 0 ? JSON.parse(readFileSync(join(tmp, 'roads-two', 'pulupandan-roads.json'), 'utf8')) : null;
+  check('build-roads writes one file per area, each with its own roads', br2.code === 0 && pulu.area === 'pulupandan' &&
+    pulu.ways.map((w) => w.id).join(' ') === '100 106 108' && JSON.stringify(pulu.ways[1].pts) === '[4,0]', br2.out + JSON.stringify(pulu?.ways.map((w) => w.id)));
+
+  const cr = run('check-roads.mjs', [roadsPath, '--area', 'bago-city', '--bounds', bago]);
+  check('check-roads accepts a good file', cr.code === 0 && /6 roads, 9 points, 10 road pieces/.test(cr.out) && /bytes/.test(cr.out), cr.out);
+  const good = EXPECTED_ROADS;
+  const ways0 = good.ways[0];
+  const badRoads = {
+    'schema 2': { ...good, schema: 2 },
+    'no points': { ...good, nodes: [] },
+    'odd number list': { ...good, nodes: good.nodes.slice(1) },
+    'point not a whole number': { ...good, nodes: [10.5, ...good.nodes.slice(1)] },
+    'point number out of range': { ...good, ways: [...good.ways, { ...ways0, pts: [0, 9] }] },
+    'negative point number': { ...good, ways: [{ ...ways0, pts: [-1, 0] }, ...good.ways.slice(1)] },
+    'one point only': { ...good, ways: [{ ...ways0, pts: [0] }, ...good.ways.slice(1)] },
+    'point repeated': { ...good, ways: [{ ...ways0, pts: [0, 0, 1] }, ...good.ways.slice(1)] },
+    'footway kind': { ...good, ways: [{ ...ways0, c: 'footway' }, ...good.ways.slice(1)] },
+    'missing hgv': { ...good, ways: [Object.fromEntries(Object.entries(ways0).filter(([k]) => k !== 'hgv')), ...good.ways.slice(1)] },
+    'unknown key': { ...good, extra: 1 },
+    'oneway 2': { ...good, ways: [{ ...ways0, o: 2 }, ...good.ways.slice(1)] },
+    'acc yes': { ...good, ways: [{ ...ways0, acc: 'yes' }, ...good.ways.slice(1)] },
+    'no ways': { ...good, ways: [] },
+    // The store server's own rules (server/src/maps/roads-file.ts parseRoads).
+    'road id twice': { ...good, ways: [...good.ways, { ...good.ways[1], pts: [5, 7] }] },
+    'name with >': { ...good, ways: [{ ...ways0, n: 'Purok 1 > Purok 2' }, ...good.ways.slice(1)] },
+    'name with <': { ...good, ways: [{ ...ways0, n: 'Bago <- Ma-ao' }, ...good.ways.slice(1)] },
+    'name with a control character': { ...good, ways: [{ ...ways0, n: 'Rizal\u0007Street' }, ...good.ways.slice(1)] },
+    'name over 200 letters': { ...good, ways: [{ ...ways0, n: 'R'.repeat(201) }, ...good.ways.slice(1)] },
+    'width 1000 m': { ...good, ways: [{ ...ways0, w: 1000 }, ...good.ways.slice(1)] },
+    'more than 100,000 points on a road': { ...good, ways: [{ ...ways0, pts: Array.from({ length: 100_001 }, (_, i) => i % 2) }, ...good.ways.slice(1)] },
+    'only one point in the file': { ...good, nodes: good.nodes.slice(0, 2), ways: [{ ...ways0, pts: [0, 0] }] },
+    'no credit': Object.fromEntries(Object.entries(good).filter(([k]) => k !== 'attribution')),
+    'bounds past 180': { ...good, bounds: [122.78, 10.40, 181, 10.66] },
+    'bad time': { ...good, osmTimestamp: 'last month' },
+    'roads do not join up': { ...good, nodes: [1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6],
+      ways: [{ ...ways0, pts: [0, 1] }, { ...ways0, id: 2, pts: [2, 3] }, { ...ways0, id: 3, pts: [4, 5] }] },
+  };
+  for (const [name, value] of Object.entries(badRoads)) {
+    const p = join(tmp, 'bad', 'bago-city-roads.json');
+    mkdirSync(dirname(p), { recursive: true });
+    writeFileSync(p, JSON.stringify(value));
+    const r = run('check-roads.mjs', [p, '--area', 'bago-city']);
+    check(`check-roads refuses: ${name}`, r.code === 1, r.out);
+  }
+  check('check-roads refuses: another area', run('check-roads.mjs', [roadsPath, '--area', 'pulupandan']).code === 1);
+  check('check-roads refuses: other bounds', run('check-roads.mjs', [roadsPath, '--bounds', '122.9,10.4,123.17,10.66']).code === 1);
+  copyFileSync(roadsPath, join(tmp, 'roads.json'));
+  check('check-roads refuses: file name not <area>-roads.json', run('check-roads.mjs', [join(tmp, 'roads.json')]).code === 1);
+  writeFileSync(join(tmp, 'bad', 'bago-city-roads.json'), '{ "schema": ');
+  check('check-roads refuses: not JSON', run('check-roads.mjs', [join(tmp, 'bad', 'bago-city-roads.json')]).code === 1);
+  const nearBago = [10530000, 122830000, 10531000, 122831000, 10532000, 122832000, 10533000, 122833000];
+  check('check-roads in code: half joined is enough', checkRoads({ ...good, nodes: nearBago,
+    ways: [{ ...ways0, pts: [0, 1] }, { ...ways0, id: 2, pts: [2, 3] }] }).problems.length === 0);
+  // 8 Dec 2026: the store server's own rules: a point far outside the area, and invisible letters in a name.
+  check('check-roads in code: a road far outside the area is refused', checkRoads({ ...good, nodes: [...nearBago.slice(0, 6), 12530000, 122830000],
+    ways: [{ ...ways0, pts: [0, 1, 2] }, { ...ways0, id: 2, pts: [2, 3] }] }).problems.some((m) => /outside the area/.test(m)));
+  check('check-roads in code: a zero-width letter in a name is refused', checkRoads({ ...good, nodes: nearBago,
+    ways: [{ ...ways0, n: 'Rizal\u200b Street', pts: [0, 1, 2, 3] }] }).problems.some((m) => /plain text/.test(m)));
+  check('cleanName takes out the letters the store server refuses', cleanName('Rizal\u200b\u202eStreet\u0085\ufeff') === 'Rizal Street');
+  {
+    const ws = [
+      { id: 1, c: 'trunk', n: 'Araneta Street', o: 0, pts: [0, 1] },
+      { id: 2, c: 'trunk', n: null, o: 1, pts: [1, 2] },
+      { id: 3, c: 'trunk', n: null, o: 1, pts: [2, 3] },
+      { id: 4, c: 'residential', n: null, o: 0, pts: [3, 4] },
+      { id: 5, c: 'trunk', n: null, o: 0, pts: [7, 8] },
+    ];
+    const got = borrowNames(ws);
+    check('borrowNames: an unnamed highway piece takes the name of the highway it joins (also along a chain)',
+      got === 2 && ws[1].n === 'Araneta Street' && ws[2].n === 'Araneta Street' && ws[3].n === null && ws[4].n === null, JSON.stringify(ws));
+    const two = [{ id: 1, c: 'primary', n: 'A Street', o: 0, pts: [0, 1] }, { id: 2, c: 'primary', n: null, o: 0, pts: [1, 2] }, { id: 3, c: 'primary', n: 'B Street', o: 0, pts: [2, 3] }];
+    check('borrowNames: two different names around it: no name is guessed', borrowNames(two) === 0 && two[1].n === null);
+  }
+
   // 5. make-manifest with the owner's list (Bago City only)
   const mm = run('make-manifest.mjs', ['--areas', contractAreas, '--dir', join(tmp, 'out'), '--version', '2026-12-07',
     '--osm-timestamp', '2026-12-06T20:21:02Z', '--generated-at', '2026-12-07T04:40:00.000Z']);
@@ -193,7 +423,7 @@ try {
   check('manifest top fields', m.schema === 1 && m.version === '2026-12-07' && m.osmTimestamp === '2026-12-06T20:21:02.000Z' &&
     m.generatedAt === '2026-12-07T04:40:00.000Z' && m.attribution === '© OpenStreetMap contributors', JSON.stringify(m));
   check('manifest keys in contract order', JSON.stringify(Object.keys(m)) ===
-    JSON.stringify(['schema', 'version', 'osmTimestamp', 'generatedAt', 'attribution', 'files']));
+    JSON.stringify(['schema', 'version', 'osmTimestamp', 'generatedAt', 'attribution', 'files', 'roads']));
   check('manifest has two files', m.files.length === 2);
   const [pm, fj] = m.files;
   check('manifest pmtiles entry', JSON.stringify({ ...pm, bytes: 0, sha256: '' }) === JSON.stringify({
@@ -202,7 +432,15 @@ try {
   check('manifest pmtiles bytes and sha256', pm.bytes === readFileSync(tiles).length && pm.sha256 === sha(tiles));
   check('manifest fonts entry', JSON.stringify(Object.keys(fj)) === JSON.stringify(['name', 'kind', 'bytes', 'sha256']) &&
     fj.name === 'fonts.json' && fj.kind === 'fonts' && fj.bytes === readFileSync(fontsOut).length && fj.sha256 === sha(fontsOut));
-  check('manifest file names are safe', m.files.every((f) => /^[a-z0-9-]+\.(pmtiles|json)$/.test(f.name)));
+  check('manifest file names are safe', [...m.files, ...m.roads].every((f) => /^[a-z0-9-]+\.(pmtiles|json)$/.test(f.name)));
+  check('manifest roads entry', m.roads.length === 1 && JSON.stringify(m.roads[0]) === JSON.stringify({ name: 'bago-city-roads.json',
+    area: 'bago-city', format: 1, bytes: readFileSync(roadsPath).length, sha256: sha(roadsPath) }), JSON.stringify(m.roads));
+  check('manifest roads areas are map areas', m.roads.every((r) => m.files.some((f) => f.kind === 'pmtiles' && f.area === r.area)));
+  const mmNo = run('make-manifest.mjs', ['--areas', contractAreas, '--dir', join(tmp, 'out'), '--version', '2026-12-07',
+    '--osm-timestamp', '2026-12-06T20:21:02Z', '--out', join(tmp, 'manifest-no-roads.json'), '--no-roads']);
+  const mNo = JSON.parse(readFileSync(join(tmp, 'manifest-no-roads.json'), 'utf8'));
+  check('make-manifest --no-roads leaves "roads" out and "files" as before', mmNo.code === 0 && !('roads' in mNo) &&
+    JSON.stringify(mNo.files) === JSON.stringify(m.files), mmNo.out);
 
   // Two areas: the main one comes first even if listed second.
   const twoDir = join(tmp, 'two');
@@ -212,10 +450,16 @@ try {
   writeFileSync(join(twoDir, 'fonts.json'), readFileSync(fontsOut));
   const twoAreas = join(tmp, 'areas-main-second.json');
   writeFileSync(twoAreas, JSON.stringify([second, base]));
+  const mmMissing = run('make-manifest.mjs', ['--areas', twoAreas, '--dir', twoDir, '--version', '2026-12-07', '--osm-timestamp', '2026-12-06T20:21:02Z']);
+  check('make-manifest fails when a roads file is missing', mmMissing.code === 1 && /bago-city-roads\.json is missing/.test(mmMissing.out), mmMissing.out);
+  copyFileSync(roadsPath, join(twoDir, 'bago-city-roads.json'));
+  copyFileSync(join(tmp, 'roads-two', 'pulupandan-roads.json'), join(twoDir, 'pulupandan-roads.json'));
   const mm2 = run('make-manifest.mjs', ['--areas', twoAreas, '--dir', twoDir, '--version', '2026-12-07', '--osm-timestamp', '2026-12-06T20:21:02Z']);
   const m2 = JSON.parse(readFileSync(join(twoDir, 'manifest.json'), 'utf8'));
   check('two areas: main first, fonts last', mm2.code === 0 &&
     m2.files.map((f) => f.name).join(' ') === 'bago-city.pmtiles pulupandan.pmtiles fonts.json', mm2.out);
+  check('two areas: roads in the same order', m2.roads.map((r) => `${r.name}/${r.area}`).join(' ') ===
+    'bago-city-roads.json/bago-city pulupandan-roads.json/pulupandan', JSON.stringify(m2.roads));
 
   // Missing file or bad inputs must fail.
   rmSync(join(twoDir, 'pulupandan.pmtiles'));
@@ -232,14 +476,20 @@ try {
   fakePmtiles(join(bigDir, 'bago-city.pmtiles'));
   truncateSync(join(bigDir, 'bago-city.pmtiles'), 300 * 1024 * 1024 + 1); // sparse: no real disk used
   writeFileSync(join(bigDir, 'fonts.json'), readFileSync(fontsOut));
-  const big = run('make-manifest.mjs', ['--areas', contractAreas, '--dir', bigDir, '--version', '2026-12-07', '--osm-timestamp', '2026-12-06T20:21:02Z']);
+  const big = run('make-manifest.mjs', ['--areas', contractAreas, '--dir', bigDir, '--version', '2026-12-07', '--osm-timestamp', '2026-12-06T20:21:02Z', '--no-roads']);
   check('make-manifest fails on a map file over 300 MB', big.code === 1 && /300 MB/.test(big.out), big.out);
+  writeFileSync(join(bigDir, 'bago-city.pmtiles'), readFileSync(tiles));
+  writeFileSync(join(bigDir, 'bago-city-roads.json'), '');
+  truncateSync(join(bigDir, 'bago-city-roads.json'), 300 * 1024 * 1024 + 1);
+  const bigRoads = run('make-manifest.mjs', ['--areas', contractAreas, '--dir', bigDir, '--version', '2026-12-07', '--osm-timestamp', '2026-12-06T20:21:02Z']);
+  check('make-manifest fails on a roads file over 300 MB', bigRoads.code === 1 && /300 MB/.test(bigRoads.out), bigRoads.out);
   rmSync(bigDir, { recursive: true, force: true });
 
   // 6. The workflow uses these tools and pins its actions to a major version.
   const yml = readFileSync(join(repo, '.github', 'workflows', 'build-map.yml'), 'utf8');
   check('workflow has no tab characters', !yml.includes('\t'));
-  for (const s of ['scripts/test.mjs', 'scripts/areas.mjs', 'scripts/check-pmtiles.mjs', 'scripts/pack-fonts.mjs', 'scripts/make-manifest.mjs']) {
+  for (const s of ['scripts/test.mjs', 'scripts/areas.mjs', 'scripts/check-pmtiles.mjs', 'scripts/pack-fonts.mjs', 'scripts/make-manifest.mjs',
+    'scripts/build-roads.mjs', 'scripts/check-roads.mjs']) {
     check(`workflow runs ${s}`, yml.includes(s));
   }
   const uses = [...yml.matchAll(/uses:\s*(\S+)/g)].map((x) => x[1]);
@@ -261,6 +511,10 @@ try {
   check('a published map is never changed', /already published today/.test(buildJob) && /already published today/.test(publishJob ?? '') &&
     !/--clobber|delete-asset/.test(yml));
   check('publish keeps the monthly job on (last-build.txt)', /last-build\.txt/.test(publishJob ?? ''));
+  check('publish uploads the road files listed in manifest.json', /\.roads/.test(publishJob ?? ''));
+  const at = (t) => buildJob.indexOf(`node scripts/${t}`);
+  check('road files are built after the map files, checked, then listed', at('check-pmtiles.mjs') > 0 && at('build-roads.mjs') > at('check-pmtiles.mjs') &&
+    at('check-roads.mjs') > at('build-roads.mjs') && at('make-manifest.mjs') > at('check-roads.mjs'));
 } catch (err) {
   failures += 1;
   console.error('FAIL (crashed):', err.stack || err.message);

@@ -37,11 +37,46 @@ The store PC looks here for the newest files:
   so the store PC knows each download is complete.
 - `bago-city.pmtiles`: the map of Bago City (one file per area in `areas.json`).
 - `fonts.json`: the letters used to write street and place names on the map.
+- `bago-city-roads.json`: the road network of Bago City (one per area, see
+  below).
 
 Each release is named after the day it was built, for example `map-2026-12-07`.
 Only the newest 3 releases are kept. A published map is never changed: if a
 map was already published today (GitHub's day starts at 8 in the morning,
 Philippine time), the job stops with "Run it again tomorrow" and nothing changes.
+
+## The road network file (for directions)
+
+Owner, 7 Dec 2026: RJR finds the way for a delivery by itself, on the store
+PC, without Google and without the internet.
+
+The map pictures (`.pmtiles`) cannot be used to find a way, so each release
+also has `<area>-roads.json` (for example `bago-city-roads.json`, about 5 MB).
+It lists the roads a vehicle can use, with their name, kind (main road,
+street, farm road ...), one way or not, closed to the public or not, no trucks
+or not, and width when OpenStreetMap has it. Footpaths, steps and bike paths
+are left out. Roads up to about 2 km outside the area are kept, so a way that
+leaves town for a moment still works.
+
+Rules the builder follows (8 Dec 2026): roundabouts and circular junctions
+are one way; roads closed to cars (`motorcar=no`, often lanes for motorcycles
+and tricycles) are marked "no trucks"; road names are made plain (no `<`, `>`
+or control characters, at most 200 letters) and each road number appears once
+(a road cut by a missing point keeps its longest piece), because the store
+server refuses a whole file that breaks these. The file carries the credit
+"© OpenStreetMap contributors, ODbL 1.0".
+
+The RJR Server reads this file to suggest routes and arrival times for the
+drivers. The Owner's and Manager's own corrections (closed or flooded roads,
+no trucks, missing roads) are kept on the store PC, not here, and are applied
+on top of it. It is made by `scripts/build-roads.mjs` and checked by
+`scripts/check-roads.mjs` before the release is published; `manifest.json`
+lists it in a separate `roads` list (older RJR ERP copies simply ignore it).
+
+To try it by hand on a downloaded Negros file:
+
+    node scripts/build-roads.mjs negros.osm.pbf areas.json out
+    node scripts/check-roads.mjs out/bago-city-roads.json --area bago-city
 
 ## How the store PC uses it
 
