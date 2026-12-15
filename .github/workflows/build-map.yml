@@ -9,6 +9,13 @@
 # Since 8 Dec 2026 each area also gets a road network file "<area>-roads.json"
 # for the store PC's own route finder (scripts/build-roads.mjs).
 #
+# Since 16 Dec 2026 each area listed in barangays.json also gets its barangay
+# borders "<area>-barangays.geojson" (scripts/build-barangays.mjs), from the
+# PSA/NAMRIA boundaries published by UN OCHA on HDX (licence CC BY-IGO 3.0).
+# They are optional: if HDX cannot be reached or its licence changed, the map
+# is published without them (a warning in the run) and the store PC keeps the
+# borders it has.
+#
 # Two jobs: "build" downloads and runs outside programs (Planetiler, fonts)
 # with a READ-ONLY token; "publish" only runs gh and jq on the finished files
 # and is the only part that may write to this repository.
@@ -77,6 +84,7 @@ jobs:
         run: |
           node scripts/test.mjs
           node scripts/areas.mjs areas.json
+          node scripts/build-barangays.mjs --check-list barangays.json areas.json
 
       - name: Choose the version and the Planetiler version
         id: version
@@ -232,6 +240,46 @@ jobs:
             node scripts/check-roads.mjs "out/$area-roads.json" --area "$area" --bounds "$bounds" < /dev/null
           done < <(node scripts/areas.mjs --list areas.json)
 
+      # The barangay borders (optional). Only data is downloaded (no program):
+      # HDX's own list says which file and which licence; the file is used only
+      # while the licence is still CC BY-IGO. Any problem: no borders this month.
+      - name: Build the barangay borders (PSA/NAMRIA via OCHA HDX, optional)
+        id: barangays
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          rm -rf data/hdx
+          mkdir -p data/hdx
+          curl -fsS --retry 3 -o data/hdx/package.json "https://data.humdata.org/api/3/action/package_show?id=cod-ab-phl"
+          lic=$(jq -r '.result.license_id // empty' data/hdx/package.json)
+          if [[ "$lic" != "cc-by-igo" ]]; then
+            echo "::warning::The licence of the barangay borders on HDX is now '$lic' (was cc-by-igo). They were left out; ask the RJR developer to check the new licence."
+            exit 1
+          fi
+          jq -r '[.result.resources[] | select((.name // "" | ascii_downcase | endswith(".geojson.zip")))][0] | "\(.url)\t\(.size // 0)\t\(.last_modified // "")"' data/hdx/package.json > data/hdx/resource.tsv
+          IFS=$'\t' read -r url size modified < data/hdx/resource.tsv
+          if ! [[ "$url" =~ ^https://data\.humdata\.org/ ]]; then
+            echo "::warning::HDX lists no GeoJSON boundary file (got '$url'). Barangay borders left out."
+            exit 1
+          fi
+          if (( size > 400000000 )); then
+            echo "::warning::The HDX boundary file is ${size} bytes (more than 400 MB). Barangay borders left out."
+            exit 1
+          fi
+          day=$(date -u -d "${modified:-now}" +%F 2>/dev/null || date -u +%F)
+          curl -fSL --retry 3 --no-progress-meter --max-filesize 400000000 -o data/hdx/boundaries.zip "$url"
+          unzip -o -q -j data/hdx/boundaries.zip '*admin4*.geojson' '*admin3*.geojson' -d data/hdx
+          a4=$(ls data/hdx/*admin4*.geojson | head -1)
+          a3=$(ls data/hdx/*admin3*.geojson | head -1)
+          node scripts/build-barangays.mjs --admin4 "$a4" --admin3 "$a3" --list barangays.json --areas areas.json \
+            --out out --source-date "$day"
+
+      - name: Note when the barangay borders were left out
+        if: steps.barangays.outcome == 'failure'
+        run: |
+          rm -f out/*-barangays.geojson
+          echo "::warning::This map has no barangay borders (see the step above). The map and the roads are published as usual."
+
       - name: Pack the map letters (fonts.json)
         run: |
           rm -rf fonts-src
@@ -273,7 +321,8 @@ jobs:
           OSM_TIMESTAMP: ${{ steps.osm.outputs.osm_timestamp }}
         run: |
           node scripts/make-manifest.mjs --areas areas.json --dir out \
-            --version "$VERSION" --osm-timestamp "$OSM_TIMESTAMP" --out out/manifest.json
+            --version "$VERSION" --osm-timestamp "$OSM_TIMESTAMP" --out out/manifest.json \
+            --barangays barangays.json
           cat out/manifest.json
           {
             echo "RJR offline map, built $VERSION."
@@ -285,10 +334,14 @@ jobs:
             echo "|---|---|---|"
             jq -r '.files[] | "| \(.name) | \(.title // "-") | \((.bytes / 1048576 * 10 | round) / 10) MB |"' out/manifest.json
             jq -r '(.roads // [])[] | "| \(.name) | \(.area) (roads) | \((.bytes / 1048576 * 10 | round) / 10) MB |"' out/manifest.json
+            jq -r '(.barangays // [])[] | "| \(.name) | \(.area) (\(.count) barangays) | \((.bytes / 1048576 * 10 | round) / 10) MB |"' out/manifest.json
             echo
             echo "Map data © OpenStreetMap contributors, ODbL"
             echo "Tiles: OpenMapTiles schema (© OpenMapTiles)"
             echo "Fonts: Noto Sans, SIL Open Font License"
+            if jq -e '(.barangays // []) | length > 0' out/manifest.json > /dev/null; then
+              echo "Barangay borders: PSA and NAMRIA, via OCHA/HDX, CC BY-IGO 3.0 (simplified by RJR)"
+            fi
           } > out/notes.md
 
       - name: Hand the finished files to the publish job
@@ -318,6 +371,7 @@ jobs:
               echo "|---|---|---|---|"
               jq -r '.files[] | "| \(.name) | \(.title // "-") | \(if .main then "yes" else "" end) | \(.bytes) |"' out/manifest.json
               jq -r '(.roads // [])[] | "| \(.name) | \(.area) (roads) | | \(.bytes) |"' out/manifest.json
+              jq -r '(.barangays // [])[] | "| \(.name) | \(.area) (\(.count) barangays) | | \(.bytes) |"' out/manifest.json
             else
               echo "No manifest.json was made (the build stopped before it)."
             fi
@@ -348,16 +402,16 @@ jobs:
             echo "::error::Bad version '$VERSION'"
             exit 1
           fi
-          # Only the files manifest.json lists (the map files and the road
-          # network files), plus manifest.json itself.
+          # Only the files manifest.json lists (the map files, the road
+          # network files and the barangay borders), plus manifest.json itself.
           files=()
           while read -r name; do
-            if ! [[ "$name" =~ ^[a-z0-9-]+\.(pmtiles|json)$ ]] || [[ "$name" == "manifest.json" ]] || [[ ! -f "out/$name" ]]; then
+            if ! [[ "$name" =~ ^[a-z0-9-]+\.(pmtiles|json|geojson)$ ]] || [[ "$name" == "manifest.json" ]] || [[ ! -f "out/$name" ]]; then
               echo "::error::manifest.json names a file that is not allowed or missing: $name"
               exit 1
             fi
             files+=("out/$name")
-          done < <(jq -r '.files[].name, (.roads // [])[].name' out/manifest.json)
+          done < <(jq -r '.files[].name, (.roads // [])[].name, (.barangays // [])[].name' out/manifest.json)
           draft=$(gh release view "$tag" --json isDraft -q .isDraft 2>/dev/null || echo none)
           if [[ "$draft" == "false" ]]; then
             # Never change a published map: the store PC would not notice.

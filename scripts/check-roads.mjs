@@ -7,6 +7,8 @@
 // file name "<area>-roads.json"), at least two road points, every point number
 // of every road in range, and that the roads join up: one connected group must
 // hold at least half of all road pieces. Prints the counts and the size.
+// Since 16 Dec 2026 also the optional road details ("details" at the top,
+// then s, br, fd, mw, mh, ms on a road; see build-roads.mjs).
 // It is never weaker than the store server's own check (server/src/maps/
 // roads-file.ts parseRoads in RJR ERP): a file the store PC would refuse makes
 // it refuse the whole monthly release, map included, so it stops here instead.
@@ -15,10 +17,12 @@
 import { readFileSync, statSync } from 'node:fs';
 import { basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { KEPT_CLASSES, MAX_NAME, NOT_PLAIN_RE, ROADS_ATTRIBUTION, roadsFileName } from './build-roads.mjs';
+import { KEPT_CLASSES, MAX_NAME, NOT_PLAIN_RE, ROADS_ATTRIBUTION, ROAD_DETAILS, roadsFileName } from './build-roads.mjs';
 
 const AREA_RE = /^[a-z0-9-]{1,40}$/;
 const TOP_KEYS = ['schema', 'area', 'bounds', 'osmTimestamp', 'attribution', 'nodes', 'ways'];
+/** Optional top-level keys (16 Dec 2026): "details" = the optional road keys this file may carry. */
+const TOP_OPTIONAL = ['details'];
 /** The store server's rules (roads-file.ts): plain names, width under 1000 m, at most 100,000 points per road. */
 // 8 Dec 2026: the same letters the store server refuses (server/src/maps/roads-file.ts NOT_PLAIN).
 const PLAIN_NAME_RE = NOT_PLAIN_RE;
@@ -27,6 +31,16 @@ const FAR_DEG = 1;
 const MAX_WIDTH = 1000;
 const MAX_PTS = 100_000;
 const WAY_KEYS = ['id', 'c', 'n', 'o', 'acc', 'hgv', 'w', 'pts'];
+/** Optional road details (16 Dec 2026, build-roads.mjs ROAD_DETAILS): written only when OpenStreetMap has them. */
+const DETAIL_RULES = {
+  s: (v) => v === 'p' || v === 'u',
+  br: (v) => v === 1,
+  fd: (v) => v === 1,
+  mw: (v) => typeof v === 'number' && Number.isFinite(v) && v > 0 && v <= 100,
+  mh: (v) => typeof v === 'number' && Number.isFinite(v) && v > 0 && v <= 20,
+  ms: (v) => Number.isInteger(v) && v >= 5 && v <= 150,
+};
+const DETAIL_WORDS = { s: '"p" or "u"', br: '1', fd: '1', mw: 'tonnes (over 0, at most 100)', mh: 'metres (over 0, at most 20)', ms: 'whole km/h (5 to 150)' };
 const ACC = new Set(['no', 'private', 'destination']);
 const HGV = new Set(['no', 'yes']);
 const MAX_PROBLEMS = 20;
@@ -36,7 +50,13 @@ export function checkRoads(roads, { area, bounds, fileName } = {}) {
   const problems = [];
   const bad = (m) => { if (problems.length < MAX_PROBLEMS) problems.push(m); else if (problems.length === MAX_PROBLEMS) problems.push('(more problems not shown)'); };
   if (roads === null || typeof roads !== 'object' || Array.isArray(roads)) return { problems: ['the file is not a JSON object'], stats: null };
-  for (const k of Object.keys(roads)) if (!TOP_KEYS.includes(k)) bad(`unknown key "${k}"`);
+  for (const k of Object.keys(roads)) if (!TOP_KEYS.includes(k) && !TOP_OPTIONAL.includes(k)) bad(`unknown key "${k}"`);
+  const details = roads.details;
+  if (details !== undefined && (!Array.isArray(details) || details.length !== ROAD_DETAILS.length || details.some((k, i) => k !== ROAD_DETAILS[i]))) {
+    bad(`"details" must be ${JSON.stringify(ROAD_DETAILS)}`);
+  }
+  // Road details may only appear in a file that lists them (a reader trusts "details" to know what a missing key means).
+  const detailKeys = details === undefined ? [] : ROAD_DETAILS;
   for (const k of TOP_KEYS) if (!(k in roads)) bad(`missing "${k}"`);
   if (roads.schema !== 1) bad(`"schema" must be 1 (got ${JSON.stringify(roads.schema)})`);
   if (typeof roads.area !== 'string' || !AREA_RE.test(roads.area)) bad(`"area" must use only a-z, 0-9 and - (got ${JSON.stringify(roads.area)})`);
@@ -81,7 +101,11 @@ export function checkRoads(roads, { area, bounds, fileName } = {}) {
     ways.forEach((wy, i) => {
       const where = `road #${i + 1}${wy && typeof wy === 'object' && 'id' in wy ? ` (id ${wy.id})` : ''}`;
       if (wy === null || typeof wy !== 'object' || Array.isArray(wy)) { bad(`${where}: must be an object`); return; }
-      for (const k of Object.keys(wy)) if (!WAY_KEYS.includes(k)) bad(`${where}: unknown key "${k}"`);
+      for (const k of Object.keys(wy)) {
+        if (detailKeys.includes(k)) { if (!DETAIL_RULES[k](wy[k])) bad(`${where}: "${k}" must be ${DETAIL_WORDS[k]} (got ${JSON.stringify(wy[k])})`); }
+        else if (!WAY_KEYS.includes(k)) bad(`${where}: unknown key "${k}"`);
+      }
+      if (wy.br === 1 && wy.fd === 1) bad(`${where}: a road is on a bridge ("br") or crosses water without one ("fd"), not both`);
       for (const k of WAY_KEYS) if (!(k in wy)) bad(`${where}: missing "${k}"`);
       if (!Number.isSafeInteger(wy.id) || wy.id <= 0) bad(`${where}: "id" must be a positive whole number`);
       else if (ids.has(wy.id)) bad(`${where}: the road id ${wy.id} is in the file twice (the store server refuses that)`);
@@ -134,9 +158,11 @@ export function checkRoads(roads, { area, bounds, fileName } = {}) {
       bad(`the roads do not join up: the biggest connected group has ${largest} of ${edges} road pieces (needs at least half)`);
     }
   }
+  const detailCounts = {};
+  if (Array.isArray(ways)) for (const wy of ways) if (wy && typeof wy === 'object') for (const k of detailKeys) if (k in wy) detailCounts[k] = (detailCounts[k] ?? 0) + 1;
   return {
     problems,
-    stats: { ways: Array.isArray(ways) ? ways.length : 0, nodes: nodeCount, edges, groups, largest, unused, classes },
+    stats: { ways: Array.isArray(ways) ? ways.length : 0, nodes: nodeCount, edges, groups, largest, unused, classes, details: detailCounts },
   };
 }
 
@@ -177,6 +203,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   console.log(`  ${stats.ways} roads, ${stats.nodes} points, ${stats.edges} road pieces`);
   console.log(`  ${stats.groups} connected group(s); the biggest has ${stats.largest} pieces (${share}%)`);
   console.log(`  kinds: ${Object.entries(stats.classes).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k} ${v}`).join(', ')}`);
+  if (roads.details) console.log(`  details: ${ROAD_DETAILS.map((k) => `${k} ${stats.details[k] ?? 0}`).join(', ')}`);
   if (stats.unused) console.log(`  ${stats.unused} point(s) not used by any road`);
   console.log(`  size ${bytes} bytes (${(bytes / 1048576).toFixed(1)} MB)`);
 }

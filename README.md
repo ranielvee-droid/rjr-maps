@@ -13,6 +13,8 @@ when the internet is down.
 Only public map tools and public map data:
 
 - `areas.json`: which places get a map (today only Bago City).
+- `barangays.json`: which map areas also get their barangay borders, and the
+  government (PSA) code of the city or town (today Bago City, `PH0604502`).
 - `.github/workflows/build-map.yml`: the monthly job that builds the map.
 - `scripts/`: small helper programs used by the job, and a self-test.
 - `last-build.txt`: written by the job after each new map (see below).
@@ -39,6 +41,8 @@ The store PC looks here for the newest files:
 - `fonts.json`: the letters used to write street and place names on the map.
 - `bago-city-roads.json`: the road network of Bago City (one per area, see
   below).
+- `bago-city-barangays.geojson`: the borders of Bago City's 24 barangays and
+  the city outline (optional, since 16 Dec 2026, see below).
 
 Each release is named after the day it was built, for example `map-2026-12-07`.
 Only the newest 3 releases are kept. A published map is never changed: if a
@@ -77,6 +81,42 @@ To try it by hand on a downloaded Negros file:
 
     node scripts/build-roads.mjs negros.osm.pbf areas.json out
     node scripts/check-roads.mjs out/bago-city-roads.json --area bago-city
+
+## More details for Bago City (16 Dec 2026)
+
+Owner, 16 Dec 2026: "Upgrade the map that's specific in area in Bago City with
+more details and features for the map."
+
+**Road details.** Each road in `<area>-roads.json` may now also say, when
+OpenStreetMap has it: paved or unpaved (`"s": "p"` or `"u"`), on a bridge
+(`"br": 1`), crosses water without a bridge (a ford or a low-water crossing
+that floods, `"fd": 1`), the weight limit in tonnes (`"mw"`), the height limit
+in metres (`"mh"`) and the speed limit in km/h (`"ms"`). A road without one of
+these simply has no such key. The file also lists the keys at the top
+(`"details"`), so the RJR ERP can tell an old file from a road with no data.
+Older RJR ERP copies read the file exactly as before and ignore the new keys.
+In the Bago file of 9 Dec 2026: 1,794 roads with a surface, 361 bridges,
+2 fords, 17 weight limits, 1 height limit, 754 speed limits (about 23 KB more).
+
+**Smaller letters file.** `fonts.json` now keeps only the letters a Bago map
+uses (Latin letters with ñ and é, punctuation such as • › – …, the peso sign ₱
+and arrows), so it is about 1.7 MB instead of 4.5 MB: lighter for the drivers'
+phones. Greek, Cyrillic, Arabic and similar letters are left out; a letter
+that is not in the file is just not drawn, the map still works.
+
+**Barangay borders.** OpenStreetMap does not have the barangay borders of Bago
+City (0 of 24 on 15 Dec 2026). They come from the Philippine government's own
+boundaries (PSA and NAMRIA), as published by UN OCHA on the Humanitarian Data
+Exchange (HDX). The job downloads them from HDX each month, keeps only the
+barangays of each city in `barangays.json`, makes the shapes a little simpler
+(points closer than about 2 m are merged; about 0.13 MB for Bago) and writes
+`<area>-barangays.geojson`: each barangay with its name, its 10-digit PSGC code,
+a point for its name label and its area in km², plus the city outline.
+`manifest.json` lists it in a separate `barangays` list. It is **optional**:
+if HDX cannot be reached, or if HDX changes the licence, the map is published
+without it and the run shows a yellow warning. These borders are for finding
+your way and for reports, not for land or legal questions. Do not copy them
+into OpenStreetMap (another licence).
 
 ## How the store PC uses it
 
@@ -129,5 +169,7 @@ the signs < > & " \\ or a backtick; at most 20 areas. Ask the RJR developer to h
 - **Tiles: OpenMapTiles schema (© OpenMapTiles)**. The map layers follow the
   OpenMapTiles layout, made with Planetiler.
 - **Fonts: Noto Sans**, under the SIL Open Font License (OFL).
+- **Barangay borders: PSA and NAMRIA, via OCHA/HDX, CC BY-IGO 3.0 (simplified
+  by RJR)**. This credit must be shown wherever the borders are drawn.
 
 Full list: [LICENSE-NOTES.md](LICENSE-NOTES.md).

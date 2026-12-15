@@ -8,6 +8,19 @@
 //     "nodes": [lat1e6, lng1e6, ...],      // each road point ONCE, so crossings connect
 //     "ways": [ { "id", "c", "n", "o", "acc", "hgv", "w", "pts": [nodeIndex, ...] } ] }
 //
+// Road details (16 Dec 2026, owner: "more details for the map"; same schema 1,
+// only NEW OPTIONAL keys, so RJR ERP 1.1.12 and later read the file as before
+// and simply ignore them). A key is written only when OpenStreetMap has it:
+//   "s":  "p" paved | "u" unpaved          (surface, else tracktype on farm roads)
+//   "br": 1  on a bridge                   (bridge=yes, cantilever, beam ...)
+//   "fd": 1  crosses water without a bridge (ford=yes/intermittent, or a
+//            bridge=low_water_crossing that goes under water after rain)
+//   "mw": weight limit in tonnes           (maxweight; 0.1 t steps)
+//   "mh": height limit in metres           (maxheight; 0.01 m steps)
+//   "ms": speed limit in km/h              (maxspeed; whole numbers, mph changed to km/h)
+// The file's top-level "details" lists these keys, so a reader can tell "this
+// road has no surface in OpenStreetMap" from "this file is older than 16 Dec 2026".
+//
 //   node scripts/build-roads.mjs <osm.pbf> <areas.json> <outdir> [--osm-timestamp <ISO>]
 //
 // Reads the OpenStreetMap file twice, one part at a time (light on memory):
@@ -38,6 +51,9 @@ export const ROADS_ATTRIBUTION = '© OpenStreetMap contributors, ODbL 1.0';
 /** Longest road name the store server takes (server/src/maps/roads-file.ts). */
 export const MAX_NAME = 200;
 
+/** The optional road keys (16 Dec 2026), in the order they are written; listed in the file's "details". */
+export const ROAD_DETAILS = ['s', 'br', 'fd', 'mw', 'mh', 'ms'];
+
 /** The file name of an area's road network. */
 export const roadsFileName = (area) => `${area}-roads.json`;
 
@@ -51,6 +67,70 @@ function amount(v, unit) {
   if (!m) return null;
   const n = Number(m[1].replace(',', '.'));
   return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+const round = (n, step) => Math.round(n / step) * step;
+const tidy = (n, digits) => Number(n.toFixed(digits));
+
+/** Surface words of OpenStreetMap: paved or unpaved (16 Dec 2026). Anything else is "not known". */
+const PAVED = new Set(['paved', 'asphalt', 'concrete', 'concrete:plates', 'concrete:lanes', 'paving_stones', 'sett', 'cobblestone',
+  'unhewn_cobblestone', 'chipseal', 'metal', 'wood', 'bricks', 'brick', 'grade1']);
+const UNPAVED = new Set(['unpaved', 'gravel', 'fine_gravel', 'compacted', 'dirt', 'earth', 'ground', 'grass', 'grass_paver', 'mud', 'sand',
+  'pebblestone', 'rock', 'rocks', 'soil', 'clay', 'woodchips', 'salt', 'grade2', 'grade3', 'grade4', 'grade5']);
+/** "p" paved, "u" unpaved, or null. Mixed values ("asphalt;concrete", "concrete,_gravel"): unpaved if any part is. */
+export function surfaceOf(tags) {
+  const one = (v) => {
+    const s = low(v);
+    if (!s) return null;
+    const parts = s.split(/[;,]/).map((x) => x.replace(/^_+|_+$/g, '').trim()).filter(Boolean);
+    if (!parts.length) return null;
+    if (parts.some((x) => UNPAVED.has(x))) return 'u';
+    return parts.every((x) => PAVED.has(x)) ? 'p' : null;
+  };
+  return one(tags.surface) ?? one(tags.tracktype);
+}
+
+/** Weight limit in tonnes ("20", "4 t", "20 T", "5000 kg"), 0.1 t steps; null when none or not a number. */
+export function weightOf(v) {
+  const s = low(v);
+  if (!s) return null;
+  const kg = /^(\d+(?:[.,]\d+)?)\s*kg$/.exec(s);
+  const t = kg ? Number(kg[1].replace(',', '.')) / 1000 : amount(s, 't|ton|tons|tonnes');
+  return t !== null && t > 0 && t <= 100 ? tidy(round(t, 0.1), 1) || null : null;
+}
+
+/** Height limit in metres ("4", "3.5 m"); feet ("12'6\"") and "none"/"default" give null. */
+export function heightOf(v) {
+  const m = amount(v, 'm');
+  return m !== null && m <= 20 ? tidy(round(m, 0.01), 2) || null : null;
+}
+
+/** Speed limit in km/h ("40", "40 km/h", "25 mph"); words like "PH:urban" give null. */
+export function speedOf(v) {
+  const s = low(v);
+  if (!s) return null;
+  const r = /^(\d+(?:\.\d+)?)\s*(km\/h|kmh|kph|mph)?$/.exec(s);
+  if (!r) return null;
+  const n = Math.round(Number(r[1]) * (r[2] === 'mph' ? 1.609344 : 1));
+  return n >= 5 && n <= 150 ? n : null;
+}
+
+/** The optional details of a road (only the keys OpenStreetMap has), see ROAD_DETAILS. */
+export function wayDetails(tags) {
+  const d = {};
+  const s = surfaceOf(tags);
+  if (s) d.s = s;
+  const bridge = low(tags.bridge);
+  const ford = low(tags.ford);
+  if (bridge === 'low_water_crossing' || ford === 'yes' || ford === 'intermittent') d.fd = 1;
+  else if (bridge && bridge !== 'no') d.br = 1;
+  const mw = weightOf(tags.maxweight);
+  if (mw !== null) d.mw = mw;
+  const mh = heightOf(tags.maxheight);
+  if (mh !== null) d.mh = mh;
+  const ms = speedOf(tags.maxspeed);
+  if (ms !== null) d.ms = ms;
+  return d;
 }
 
 /**
@@ -108,7 +188,7 @@ export function wayInfo(tags) {
   // Width in metres when the map has it.
   const width = amount(tags.width, 'm');
 
-  return { c, n: name, o, acc, hgv, w: width !== null && width < 100 ? width : null };
+  return { c, n: name, o, acc, hgv, w: width !== null && width < 100 ? width : null, d: wayDetails(tags) };
 }
 
 /** Area bounds [w,s,e,n] widened by d degrees. */
@@ -128,7 +208,7 @@ export function buildAreaRoads({ area, bounds, osmTimestamp, ways, coordOf }) {
   const nodes = [];
   const index = new Map(); // OSM node id -> index in "nodes"
   const out = [];
-  const stats = { waysKept: 0, waysSplit: 0, pointsMissing: 0 };
+  const stats = { waysKept: 0, waysSplit: 0, pointsMissing: 0, details: {} };
   const sorted = [...ways].sort((a, b) => a.id - b.id);
   for (const way of sorted) {
     const coords = Array.from(way.refs, (ref) => coordOf(ref));
@@ -163,14 +243,18 @@ export function buildAreaRoads({ area, bounds, osmTimestamp, ways, coordOf }) {
         }
         return k;
       });
-      const { c, n: name, o, acc, hgv, w: width } = way.info;
-      out.push({ id: way.id, c, n: name, o, acc, hgv, w: width, pts });
+      const { c, n: name, o, acc, hgv, w: width, d = {} } = way.info;
+      const road = { id: way.id, c, n: name, o, acc, hgv, w: width };
+      for (const k of ROAD_DETAILS) if (d[k] !== undefined) road[k] = d[k];
+      road.pts = pts;
+      out.push(road);
+      for (const k of Object.keys(d)) stats.details[k] = (stats.details[k] ?? 0) + 1;
     }
     if (best) stats.waysKept += 1;
   }
   stats.namesBorrowed = borrowNames(out);
   return {
-    roads: { schema: ROADS_SCHEMA, area, bounds, osmTimestamp, attribution: ROADS_ATTRIBUTION, nodes, ways: out },
+    roads: { schema: ROADS_SCHEMA, area, bounds, osmTimestamp, attribution: ROADS_ATTRIBUTION, details: ROAD_DETAILS, nodes, ways: out },
     stats: { ...stats, ways: out.length, nodes: nodes.length / 2 },
   };
 }
@@ -277,7 +361,7 @@ export function buildRoads({ pbfPath, areasPath, outDir, osmTimestamp, log = () 
     writeFileSync(path, JSON.stringify(roads));
     const bytes = statSync(path).size;
     log(`${roadsFileName(a.area)}: ${stats.ways} roads, ${stats.nodes} points, ` +
-      `${bytes} bytes${stats.namesBorrowed ? `, ${stats.namesBorrowed} unnamed main-road pieces named after the road they join` : ''}${stats.pointsMissing ? `, ${stats.pointsMissing} points missing in the source (${stats.waysSplit} roads cut short)` : ''}`);
+      `${bytes} bytes; details: ${ROAD_DETAILS.map((k) => `${k} ${stats.details[k] ?? 0}`).join(', ')}${stats.namesBorrowed ? `, ${stats.namesBorrowed} unnamed main-road pieces named after the road they join` : ''}${stats.pointsMissing ? `, ${stats.pointsMissing} points missing in the source (${stats.waysSplit} roads cut short)` : ''}`);
     written.push({ area: a.area, path, bytes, ...stats });
   }
   return written;

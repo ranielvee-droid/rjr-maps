@@ -5,8 +5,20 @@
 //
 // Each root holds one folder per font stack, e.g. "<root>/Noto Sans Regular/0-255.pbf".
 // For each stack the first root that has its 0-255.pbf is used. Only the
-// ranges below are packed (Latin, Greek/Cyrillic, punctuation, symbols; the
-// rest is not needed for Philippine place names). No npm packages needed.
+// ranges below are packed. No npm packages needed.
+//
+// 16 Dec 2026 (owner: a smaller map pack for the drivers' phones): only the
+// letters Bago City's names and the RJR map style use are kept:
+//   0-255      Basic Latin and Latin-1 (A-Z, ñ, é, °, ×, ·)
+//   256-511    Latin Extended-A and part of Extended-B
+//   512-767    the rest of Latin Extended-B, IPA, spacing marks (ʼ ˚)
+//   8192-8447  General Punctuation (– — ' ' " " • › …) and currency (₱ U+20B1)
+//   8448-8703  letter-like signs, number forms and arrows (№ ← → ↑ ↓)
+// Greek, Cyrillic, Arabic, Hebrew, Vietnamese letters and the rest were in the
+// file before (4.5 MB) but never appear on a Bago map; it is now about 1.7 MB.
+// A letter outside these ranges is simply not drawn (MapLibre asks the store
+// server for its range, gets an empty answer and goes on); it never breaks
+// the map. Used by RJR ERP 1.1.10 and later unchanged (same fonts.json layout).
 
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -19,8 +31,8 @@ function span(fromStart, toStart) {
   for (let n = fromStart; n <= toStart; n += 256) out.push(`${n}-${n + 255}`);
   return out;
 }
-// 0-255 .. 1792-2047, 7680-7935 .. 8704-8959, 65024-65279, 65280-65535
-export const RANGES = [...span(0, 1792), ...span(7680, 8704), ...span(65024, 65280)];
+// 0-255, 256-511, 512-767, 8192-8447, 8448-8703 (see the list above)
+export const RANGES = [...span(0, 512), ...span(8192, 8448)];
 
 export function packFonts(roots) {
   const stacks = {};
